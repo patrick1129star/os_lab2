@@ -1,0 +1,254 @@
+diff --git a/Makefile b/Makefile
+index f53d937..a6ae984 100644
+--- a/Makefile
++++ b/Makefile
+@@ -164,6 +164,7 @@ UPROGS=\
+ 	$U/_zombie\
+ 	$U/_waittest\
+ 	$U/_exittest\
++	$U/_yieldtest\
+ 
+ 
+ ifeq ($(LAB),trap)
+diff --git a/kernel/defs.h b/kernel/defs.h
+index ecea5e6..b0189ab 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -108,7 +108,7 @@ void            sched(void);
+ void            setproc(struct proc*);
+ void            sleep(void*, struct spinlock*);
+ void            userinit(void);
+-int             wait(uint64);
++int             wait(uint64,int);
+ void            wakeup(void*);
+ void            yield(void);
+ int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 1607145..3d585e1 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -6,6 +6,14 @@
+ #include "proc.h"
+ #include "defs.h"
+ 
++static char *states[] = {
++  [UNUSED]    "unused",
++  [SLEEPING]  "sleep",
++  [RUNNABLE]  "runble",
++  [RUNNING]   "run",
++  [ZOMBIE]    "zombie"
++};
++
+ struct cpu cpus[NCPU];
+ 
+ struct proc proc[NPROC];
+@@ -271,6 +279,7 @@ int fork(void) {
+ // Caller must hold p->lock.
+ void reparent(struct proc *p) {
+   struct proc *pp;
++  int child_num = 0;
+ 
+   for (pp = proc; pp < &proc[NPROC]; pp++) {
+     // this code uses pp->parent without holding pp->lock.
+@@ -282,6 +291,10 @@ void reparent(struct proc *p) {
+       // because only the parent changes it, and we're the parent.
+       acquire(&pp->lock);
+       pp->parent = initproc;
++      exit_info("proc %d exit, child %d, pid %d, name %s, state %s\n", 
++          p->pid, child_num, pp->pid, pp->name, states[pp->state]);
++      ++child_num;
++
+       // we should wake up init here, but that would require
+       // initproc->lock, which would be a deadlock, since we hold
+       // the lock on one of init's children (pp). this is why
+@@ -330,6 +343,8 @@ void exit(int status) {
+   // as anything else.
+   acquire(&p->lock);
+   struct proc *original_parent = p->parent;
++  exit_info("proc %d exit, parent pid %d, name %s, state %s\n", 
++        p->pid, p->parent->pid, p->parent->name, states[p->parent->state]);
+   release(&p->lock);
+ 
+   // we need the parent's lock in order to wake it up from wait().
+@@ -356,31 +371,28 @@ void exit(int status) {
+ 
+ // Wait for a child process to exit and return its pid.
+ // Return -1 if this process has no children.
+-int wait(uint64 addr) {
++int wait(uint64 addr, int flags)
++{
+   struct proc *np;
+   int havekids, pid;
+   struct proc *p = myproc();
+ 
+-  // hold p->lock for the whole time to avoid lost
+-  // wakeups from a child's exit().
+   acquire(&p->lock);
+ 
+-  for (;;) {
++  for(;;){
+     // Scan through table looking for exited children.
+     havekids = 0;
+-    for (np = proc; np < &proc[NPROC]; np++) {
+-      // this code uses np->parent without holding np->lock.
+-      // acquiring the lock first would cause a deadlock,
+-      // since np might be an ancestor, and we already hold p->lock.
+-      if (np->parent == p) {
+-        // np->parent can't change between the check and the acquire()
+-        // because only the parent changes it, and we're the parent.
++    for(np = proc; np < &proc[NPROC]; np++){
++      if(np->parent == p){
++        // make sure the child isn't still in exit() or swtch().
+         acquire(&np->lock);
++
+         havekids = 1;
+-        if (np->state == ZOMBIE) {
++        if(np->state == ZOMBIE){
+           // Found one.
+           pid = np->pid;
+-          if (addr != 0 && copyout(p->pagetable, addr, (char *)&np->xstate, sizeof(np->xstate)) < 0) {
++          if(addr != 0 && copyout(p->pagetable, addr, (char *)&np->xstate,
++                                  sizeof(np->xstate)) < 0) {
+             release(&np->lock);
+             release(&p->lock);
+             return -1;
+@@ -395,7 +407,13 @@ int wait(uint64 addr) {
+     }
+ 
+     // No point waiting if we don't have any children.
+-    if (!havekids || p->killed) {
++    if(!havekids || p->killed){
++      release(&p->lock);
++      return -1;
++    }
++
++    // If non-blocking, return immediately without sleeping.
++    if (flags & 1) {
+       release(&p->lock);
+       return -1;
+     }
+diff --git a/kernel/proc.h b/kernel/proc.h
+index 9c16ea7..93d5309 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -104,3 +104,5 @@ struct proc {
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
+ };
++
++extern struct proc proc[NPROC];
+\ No newline at end of file
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index 4c97875..6c3ca16 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -89,6 +89,7 @@ extern uint64 sys_wait(void);
+ extern uint64 sys_write(void);
+ extern uint64 sys_uptime(void);
+ extern uint64 sys_rename(void);
++extern uint64 sys_yield(void);
+ 
+ static uint64 (*syscalls[])(void) = {
+     [SYS_fork] sys_fork,   [SYS_exit] sys_exit,     [SYS_wait] sys_wait,     [SYS_pipe] sys_pipe,
+@@ -96,7 +97,7 @@ static uint64 (*syscalls[])(void) = {
+     [SYS_chdir] sys_chdir, [SYS_dup] sys_dup,       [SYS_getpid] sys_getpid, [SYS_sbrk] sys_sbrk,
+     [SYS_sleep] sys_sleep, [SYS_uptime] sys_uptime, [SYS_open] sys_open,     [SYS_write] sys_write,
+     [SYS_mknod] sys_mknod, [SYS_unlink] sys_unlink, [SYS_link] sys_link,     [SYS_mkdir] sys_mkdir,
+-    [SYS_close] sys_close, [SYS_rename] sys_rename,
++    [SYS_close] sys_close, [SYS_rename] sys_rename, [SYS_yield] sys_yield,
+ };
+ 
+ void syscall(void) {
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 6998f87..52dbf42 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -21,3 +21,4 @@
+ #define SYS_mkdir  20
+ #define SYS_close  21
+ #define SYS_rename 22
++#define SYS_yield  23
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index a69071e..b356354 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -18,10 +18,16 @@ uint64 sys_getpid(void) { return myproc()->pid; }
+ 
+ uint64 sys_fork(void) { return fork(); }
+ 
+-uint64 sys_wait(void) {
++uint64 sys_wait(void)
++{
+   uint64 p;
+-  if (argaddr(0, &p) < 0) return -1;
+-  return wait(p);
++  int flags;
++
++  if(argaddr(0, &p) < 0)
++    return -1;
++  if(argint(1, &flags) < 0)
++    return -1;
++  return wait(p, flags);
+ }
+ 
+ uint64 sys_sbrk(void) {
+@@ -81,3 +87,37 @@ uint64 sys_rename(void) {
+   p->name[len] = '\0';
+   return 0;
+ }
++
++uint64
++sys_yield(void)
++{
++    struct proc *p = myproc();
++    
++    // 打印上下文保存地址范围
++    printf("Save the context of the process to the memory region from address %p to %p\n",
++           &p->context, (char*)&p->context + sizeof(struct context));
++
++    // 打印当前进程信息
++    printf("Current running process pid is %d and user pc is %p\n", 
++           p->pid, p->trapframe->epc);
++
++    // 查找下一个可运行进程
++    struct proc *next = 0;
++    for (struct proc *pp = proc; pp < &proc[NPROC]; pp++) {
++        if (pp != p && pp->state == RUNNABLE) {
++            next = pp;
++            printf("Next runnable process pid is %d and user pc is %p\n", 
++                   pp->pid, pp->trapframe->epc);
++            break;
++        }
++    }
++
++    if (!next) {
++        printf("No other runnable process found\n");
++    }
++
++    // 调用yield让出CPU
++    yield();
++    
++    return 0;
++}
+diff --git a/user/user.h b/user/user.h
+index ec47d9d..2add8ab 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -1,6 +1,8 @@
+ struct stat;
+ struct rtcdate;
+ 
++int yield(void);
++
+ // system calls
+ int fork(void);
+ int exit(int) __attribute__((noreturn));
+diff --git a/user/usys.pl b/user/usys.pl
+index 3a2f6c4..2918ba2 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -37,3 +37,4 @@ entry("sbrk");
+ entry("sleep");
+ entry("uptime");
+ entry("rename");
++entry("yield");
